@@ -1,0 +1,198 @@
+name: Build Koodo iOS IPA (unsigned, for self-signing)
+
+# 手动触发；带默认值，触发时 body 只传 {"ref":"main"} 即可（不要多传 inputs）
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "App 显示名称"
+        required: false
+        default: "Koodo Reader"
+      bundle_id:
+        description: "Bundle ID（自签需与证书匹配）"
+        required: false
+        default: "com.koodoreader.community"
+      deployment_target:
+        description: "最低 iOS 版本"
+        required: false
+        default: "16.6"
+
+permissions:
+  contents: read
+
+env:
+  APP_VERSION: "2.5.1"
+  IPA_NAME: KoodoReader-unsigned
+
+jobs:
+  build:
+    # 经验证：macos-15 是稳定 runner（Intel，默认 Xcode 16.4 + CocoaPods 1.17）
+    # 避免 macos-14(ARM 秒取消) / macos-13(长时间排队) / macos-26(未经本项目验证)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: yarn
+
+      # ---------- 1. 依赖 ----------
+      - name: Install Node dependencies
+        # 跳过原生脚本：Linux/CI 上 electron 的 cpu-features 重建会失败，与 Capacitor 无关
+        run: yarn install --ignore-scripts --frozen-lockfile || yarn install --ignore-scripts
+
+      - name: Ensure Capacitor 7 is present
+        run: |
+          if ! node -e "require('@capacitor/cli')" 2>/dev/null; then
+            yarn add -D --ignore-scripts \
+              @capacitor/cli@7.6.11 @capacitor/core@7.6.11 @capacitor/ios@7.6.11
+          fi
+          npx cap --version
+
+      # ---------- 2. 构建 Web 静态资源 ----------
+      - name: Build web assets
+        run: yarn build
+
+      - name: Patch web assets (safe-area)
+        run: node scripts/patch-web.mjs
+
+      # ---------- 3. 生成并配置 iOS 工程 ----------
+      - name: Generate iOS project
+        run: npx cap add ios
+
+      - name: Configure iOS project (16.6 / Universal / ATS / no-sign)
+        env:
+          APP_DISPLAY_NAME: ${{ github.event.inputs.app_name || 'Koodo Reader' }}
+          APP_BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.koodoreader.community' }}
+          ios_DEPLOYMENT_TARGET: ${{ github.event.inputs.deployment_target || '16.6' }}
+          APP_VERSION: ${{ env.APP_VERSION }}
+          APP_BUILD: ${{ github.run_number }}
+        run: node scripts/configure-ios.mjs
+
+      - name: Sync web assets and install pods
+        # cap sync 内部会调用 pod install（Capacitor 7 用 CocoaPods）
+        run: npx cap sync ios
+
+      # ---------- 4. 选择 Xcode ----------
+      - name: Select Xcode 16.4
+        run: |
+          X="/Applications/Xcode_16.4.app"
+          if [ ! -d "$X" ]; then
+            X="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort | tail -1)"
+          fi
+          echo "Using: $X"
+          sudo xcode-select -s "$X/Contents/Developer"
+          sudo xcodebuild -license accept || true
+          xcodebuild -version
+
+      - name: Verify scheme
+        run: xcodebuild -list -workspace ios/App/App.xcworkspace
+
+      # ---------- 5. Archive（不签名）----------
+      # 日志重定向到文件：失败时 tail 出来，并把 archive.log 作为 artifact 上传（真实错误在这里）
+      - name: Archive unsigned app
+        env:
+          DEPLOY_TARGET: ${{ github.event.inputs.deployment_target || '16.6' }}
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.koodoreader.community' }}
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Koodo.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/derived" \
+            IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=YES \
+            LD_RUNPATH_SEARCH_PATHS='$(inherited) @executable_path/Frameworks @loader_path/Frameworks' \
+            SWIFT_EMIT_LOC_STRINGS=NO \
+            > "$RUNNER_TEMP/archive.log" 2>&1 || {
+              echo "===== archive FAILED, tail log ====="
+              tail -n 300 "$RUNNER_TEMP/archive.log"
+              exit 1
+            }
+          echo "===== archive OK, last 20 lines ====="
+          tail -n 20 "$RUNNER_TEMP/archive.log"
+
+      - name: Upload archive log (always, for diagnosis)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-log
+          path: ${{ runner.temp }}/archive.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ---------- 6. 打包为未签名 IPA（ditto 保留符号链接与资源）----------
+      - name: Pack unsigned IPA
+        run: |
+          APP="$RUNNER_TEMP/Koodo.xcarchive/Products/Applications/App.app"
+          if [ ! -d "$APP" ]; then
+            echo "找不到 $APP"; find "$RUNNER_TEMP/Koodo.xcarchive" -name "*.app" -maxdepth 8; exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          cd "$RUNNER_TEMP/payload"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$RUNNER_TEMP/${IPA_NAME}.ipa"
+          shasum -a 256 "$RUNNER_TEMP/${IPA_NAME}.ipa" | tee "$RUNNER_TEMP/${IPA_NAME}.ipa.sha256"
+          ls -lh "$RUNNER_TEMP/${IPA_NAME}.ipa"
+
+      # ---------- 7. 内联验收（沉淀：MinimumOSVersion 必须 == 16.6）----------
+      - name: Verify IPA
+        env:
+          DEPLOY_TARGET: ${{ github.event.inputs.deployment_target || '16.6' }}
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.koodoreader.community' }}
+        run: |
+          IPA="$RUNNER_TEMP/${IPA_NAME}.ipa"
+          VDIR="$RUNNER_TEMP/verify"
+          mkdir -p "$VDIR" && cd "$VDIR"
+          unzip -tq "$IPA" >/dev/null || { echo "ZIP CRC 校验失败"; exit 1; }
+          unzip -oq "$IPA"
+          APPBIN=$(find Payload -maxdepth 2 -type f -name "App" | head -1)
+          APPDIR=$(find Payload -maxdepth 1 -type d -name "*.app" | head -1)
+          echo "App dir: $APPDIR"
+          echo "Binary : $APPBIN"
+          python3 - "$APPDIR/Info.plist" "$DEPLOY_TARGET" "$BUNDLE_ID" <<'PY'
+          import plistlib, sys
+          plist, dep, bid = sys.argv[1], sys.argv[2], sys.argv[3]
+          d = plistlib.load(open(plist, 'rb'))
+          minos = d.get('MinimumOSVersion')
+          gotbid = d.get('CFBundleIdentifier')
+          print('MinimumOSVersion:', minos)
+          print('CFBundleIdentifier:', gotbid)
+          print('CFBundleShortVersionString:', d.get('CFBundleShortVersionString'))
+          print('CFBundleVersion:', d.get('CFBundleVersion'))
+          assert minos == dep, f"最低系统不符: {minos} != {dep}"
+          assert gotbid == bid, f"Bundle ID 不符: {gotbid} != {bid}"
+          print('INFOPLIST CHECK OK')
+          PY
+          file "$APPBIN" | grep -q "arm64" || { echo "非 arm64 架构，终止"; file "$APPBIN"; exit 1; }
+          SZ=$(stat -c%s "$IPA" 2>/dev/null || stat -f%z "$IPA")
+          echo "IPA size: $SZ bytes"
+          [ "$SZ" -gt 1000000 ] || { echo "IPA 过小，疑似异常"; exit 1; }
+          echo "IPA VERIFY OK"
+
+      # ---------- 8. 上传产物 ----------
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: KoodoReader-unsigned-IPA
+          path: |
+            ${{ runner.temp }}/${{ env.IPA_NAME }}.ipa
+            ${{ runner.temp }}/${{ env.IPA_NAME }}.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
